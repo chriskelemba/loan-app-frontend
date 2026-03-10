@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { fetchImportTemplate, previewImport, runImport, truncateTargetTable } from '@/services/importApi'
+import { fetchDatabases, previewImport, runImport } from '@/services/importApi'
 
 const selectedFile = ref(null)
 const headerRow = ref(null)
@@ -8,32 +8,50 @@ const headerRow = ref(null)
 const loadingTemplate = ref(false)
 const loadingPreview = ref(false)
 const loadingRun = ref(false)
-const loadingTruncate = ref(false)
 const errorMessage = ref('')
 const actionMessage = ref('')
-const validationSuccessMessage = ref('')
 
-const templateData = ref(null)
-const selectedTable = ref('')
-const manualTableMode = ref(false)
-const manualTableName = ref('')
+const databaseData = ref(null)
+const targetTableInput = ref('')
+const targetColumnSearch = ref('')
 
 const previewData = ref(null)
 const mappedColumns = ref([])
 const runResult = ref(null)
 
-const importableTables = computed(() => templateData.value?.tables || {})
+const importableTables = computed(() => databaseData.value?.tables || {})
 const tableNames = computed(() => Object.keys(importableTables.value).sort((a, b) => a.localeCompare(b)))
-const effectiveTable = computed(() => {
-  if (manualTableMode.value) return String(manualTableName.value || '').trim()
-  return String(selectedTable.value || '').trim()
+const filteredTargetTableNames = computed(() => {
+  const query = String(targetTableInput.value || '').trim().toLowerCase()
+  if (!query) return tableNames.value
+  return tableNames.value.filter((name) => name.toLowerCase().includes(query))
 })
+const effectiveTable = computed(() => String(targetTableInput.value || '').trim())
 
 const availableColumns = computed(() => {
   const table = effectiveTable.value
-  if (!table) return []
   const fromTemplate = importableTables.value?.[table]?.columns || []
-  return Array.isArray(fromTemplate) ? fromTemplate : []
+  if (Array.isArray(fromTemplate) && fromTemplate.length) return fromTemplate
+
+  const fromPreview = previewData.value?.available_columns || []
+  if (Array.isArray(fromPreview) && fromPreview.length) return fromPreview
+
+  return []
+})
+const inferredTargetColumns = computed(() => {
+  const sourceHeaders = mappedColumns.value.map((row) => String(row?.sourceHeader || '').trim()).filter(Boolean)
+  const fromPreview = (previewData.value?.headers || []).map((header) => String(header || '').trim()).filter(Boolean)
+  const allHeaders = [...new Set([...sourceHeaders, ...fromPreview])]
+  return allHeaders.map((header) => normalizeToFieldName(header)).filter(Boolean)
+})
+const targetColumnOptions = computed(() => {
+  const merged = [...availableColumns.value, ...inferredTargetColumns.value]
+  return [...new Set(merged)]
+})
+const filteredAvailableColumns = computed(() => {
+  const query = String(targetColumnSearch.value || '').trim().toLowerCase()
+  if (!query) return targetColumnOptions.value
+  return targetColumnOptions.value.filter((name) => String(name || '').toLowerCase().includes(query))
 })
 
 const requiredColumns = computed(() => {
@@ -69,6 +87,14 @@ const selectedMap = computed(() => {
 
 function normalizeKey(value) {
   return String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '')
+}
+
+function normalizeToFieldName(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
 }
 
 function cellValue(cell) {
@@ -152,7 +178,6 @@ function onFileChange(event) {
   selectedFile.value = event?.target?.files?.[0] || null
   errorMessage.value = ''
   actionMessage.value = ''
-  validationSuccessMessage.value = ''
   resetPreviewState()
 }
 
@@ -201,20 +226,21 @@ function toApiPayload() {
   }
 }
 
-async function loadTemplate() {
+async function loadDatabases() {
   loadingTemplate.value = true
   errorMessage.value = ''
   try {
-    const response = await fetchImportTemplate('')
-    templateData.value = response?.data || {}
-    if (!manualTableMode.value && !selectedTable.value) {
-      selectedTable.value = tableNames.value.includes('loans') ? 'loans' : (tableNames.value[0] || '')
-    }
+    const response = await fetchDatabases({ baseUrl: '' })
+    databaseData.value = response?.data || {}
   } catch (error) {
-    errorMessage.value = error?.message || 'Failed to load import template.'
+    errorMessage.value = error?.message || 'Failed to load database preview.'
   } finally {
     loadingTemplate.value = false
   }
+}
+
+function pickTargetTable(name) {
+  targetTableInput.value = String(name || '').trim()
 }
 
 async function uploadAndPreview() {
@@ -223,7 +249,6 @@ async function uploadAndPreview() {
   loadingPreview.value = true
   errorMessage.value = ''
   actionMessage.value = ''
-  validationSuccessMessage.value = ''
   runResult.value = null
   try {
     const response = await previewImport(toApiPayload())
@@ -238,32 +263,11 @@ async function uploadAndPreview() {
   }
 }
 
-async function validateMappings() {
-  if (!selectedFile.value || !effectiveTable.value) return
-  loadingPreview.value = true
-  errorMessage.value = ''
-  actionMessage.value = ''
-  validationSuccessMessage.value = ''
-  try {
-    const response = await previewImport(toApiPayload())
-    previewData.value = response?.data || null
-    const validationErrors = previewData.value?.mapping_validation?.errors || []
-    if (Array.isArray(validationErrors) && validationErrors.length === 0) {
-      validationSuccessMessage.value = 'Validation successful'
-    }
-  } catch (error) {
-    errorMessage.value = error?.message || 'Failed to validate mappings.'
-  } finally {
-    loadingPreview.value = false
-  }
-}
-
 async function runImportNow() {
   if (!selectedFile.value || !effectiveTable.value) return
   loadingRun.value = true
   errorMessage.value = ''
   actionMessage.value = ''
-  validationSuccessMessage.value = ''
   runResult.value = null
   try {
     const response = await runImport({
@@ -282,30 +286,7 @@ async function runImportNow() {
   }
 }
 
-async function truncateCurrentTable() {
-  if (!effectiveTable.value) return
-
-  loadingTruncate.value = true
-  errorMessage.value = ''
-  actionMessage.value = ''
-  validationSuccessMessage.value = ''
-
-  try {
-    const response = await truncateTargetTable({
-      table: effectiveTable.value,
-      baseUrl: '',
-    })
-
-    actionMessage.value = response?.message || `Table '${effectiveTable.value}' truncated successfully.`
-    runResult.value = null
-  } catch (error) {
-    errorMessage.value = error?.message || 'Failed to truncate table.'
-  } finally {
-    loadingTruncate.value = false
-  }
-}
-
-watch([selectedTable, manualTableMode, manualTableName], () => {
+watch(effectiveTable, () => {
   if (mappedColumns.value.length === 0) return
   mappedColumns.value = mappedColumns.value.map((row) => {
     const suggested = suggestColumn(row.sourceHeader)
@@ -313,7 +294,7 @@ watch([selectedTable, manualTableMode, manualTableName], () => {
   })
 })
 
-onMounted(() => { loadTemplate() })
+onMounted(() => { loadDatabases() })
 </script>
 
 <template>
@@ -340,20 +321,30 @@ onMounted(() => { loadTemplate() })
         </div>
 
         <div class="form-row">
-          <div class="field field--auto">
-            <span class="field-label">&nbsp;</span>
-            <label class="checkbox-row">
-              <input v-model="manualTableMode" type="checkbox" class="checkbox" />
-              <span>Manual table name</span>
-            </label>
-          </div>
           <label class="field field--grow">
             <span class="field-label">Target Table</span>
-            <input v-if="manualTableMode" v-model="manualTableName" type="text" placeholder="e.g. loans" class="input input--mono" />
-            <select v-else v-model="selectedTable" class="input input--select">
-              <option v-for="t in tableNames" :key="t" :value="t">{{ t }}</option>
-            </select>
+            <input
+              v-model="targetTableInput"
+              type="text"
+              placeholder="Type to search tables (e.g. loa)"
+              class="input input--mono"
+            />
           </label>
+        </div>
+        <div class="target-table-list">
+          <button
+            v-for="t in filteredTargetTableNames"
+            :key="`target-table-${t}`"
+            type="button"
+            class="target-table-item"
+            :class="{ 'target-table-item--active': effectiveTable === t }"
+            @click="pickTargetTable(t)"
+          >
+            {{ t }}
+          </button>
+          <div v-if="!filteredTargetTableNames.length" class="target-table-empty">
+            No tables matched "{{ targetTableInput }}".
+          </div>
         </div>
 
         <div class="form-row form-row--actions">
@@ -440,6 +431,17 @@ onMounted(() => { loadTemplate() })
           <button type="button" class="btn btn--default btn--sm" @click="includeAllMappings">Include All</button>
           <button type="button" class="btn btn--default btn--sm" @click="excludeAllMappings">Exclude All</button>
         </div>
+        <div class="form-row">
+          <label class="field field--grow">
+            <span class="field-label">Search Target Columns</span>
+            <input
+              v-model="targetColumnSearch"
+              type="text"
+              class="input input--mono input--sm"
+              placeholder="Filter target columns..."
+            />
+          </label>
+        </div>
         <div class="table-scroll">
           <table class="data-table">
             <thead>
@@ -464,11 +466,13 @@ onMounted(() => { loadTemplate() })
                   <span v-if="row.columnLabel" class="source-sub">{{ row.columnLabel }}</span>
                 </td>
                 <td>
-                  <select v-if="availableColumns.length" v-model="row.targetColumn" class="input input--select input--sm">
-                    <option value="">— select —</option>
-                    <option v-for="col in availableColumns" :key="col" :value="col">{{ col }}</option>
-                  </select>
-                  <input v-else v-model="row.targetColumn" type="text" placeholder="column_name" class="input input--mono input--sm" />
+                  <input
+                    v-model="row.targetColumn"
+                    list="target-column-options"
+                    type="text"
+                    placeholder="column_name"
+                    class="input input--mono input--sm"
+                  />
                 </td>
                 <td class="td-actions">
                   <button
@@ -488,6 +492,9 @@ onMounted(() => { loadTemplate() })
             </tbody>
           </table>
         </div>
+        <datalist id="target-column-options">
+          <option v-for="col in filteredAvailableColumns" :key="`target-col-${col}`" :value="col">{{ col }}</option>
+        </datalist>
 
       </div>
     </section>
@@ -519,29 +526,10 @@ onMounted(() => { loadTemplate() })
     <section v-if="previewData" class="panel">
       <div class="panel-body">
         <div class="form-row form-row--actions">
-          <button
-            type="button"
-            class="btn btn--danger"
-            :disabled="loadingTruncate || !effectiveTable"
-            @click="truncateCurrentTable"
-          >
-            <span v-if="loadingTruncate" class="spinner spinner--white"></span>
-            {{ loadingTruncate ? 'Truncating…' : 'Truncate Target Table' }}
-          </button>
-          <button type="button" class="btn btn--default" :disabled="loadingPreview" @click="validateMappings">
-            Validate Mapping
-          </button>
-          <span v-if="validationSuccessMessage" class="validate-success-inline">
-            <span class="validate-success-dot"></span>
-            {{ validationSuccessMessage }}
-          </span>
           <button type="button" class="btn btn--success" :disabled="loadingRun || !Object.keys(selectedMap).length" @click="runImportNow">
             <span v-if="loadingRun" class="spinner spinner--white"></span>
             {{ loadingRun ? 'Importing…' : 'Run Import' }}
           </button>
-        </div>
-        <div class="hint-danger">
-          Hint: Truncate removes all rows from the selected target table before import.
         </div>
       </div>
     </section>
@@ -726,6 +714,48 @@ h1.panel-title { font-size: 15px; }
   cursor: pointer;
 }
 
+.target-table-list {
+  margin-top: -4px;
+  border: 1px solid #dde6f2;
+  border-radius: 10px;
+  background: #fff;
+  padding: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.target-table-item {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid #d4dfed;
+  background: #f7faff;
+  color: #334a67;
+  font-family: 'SF Mono', 'Fira Code', monospace;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.target-table-item:hover {
+  border-color: #adc2dc;
+  background: #edf4fc;
+}
+
+.target-table-item--active {
+  border-color: #3a6ea8;
+  background: #e8f1fb;
+  color: #1f4f85;
+}
+
+.target-table-empty {
+  font-size: 12px;
+  color: #6f8096;
+  padding: 3px 2px;
+}
+
 /* ── File input ── */
 .file-wrap { position: relative; }
 .file-hidden { position: absolute; inset: 0; opacity: 0; cursor: pointer; z-index: 2; width: 100%; }
@@ -852,33 +882,6 @@ h1.panel-title { font-size: 15px; }
 .alert--error { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
 .alert--success { background: #f0fdf4; border-color: #86efac; color: #166534; }
 .alert--warn { background: #fffbeb; border-color: #fcd34d; color: #92400e; }
-
-.hint-danger {
-  margin-top: 4px;
-  font-size: 12px;
-  color: #92400e;
-}
-
-.validate-success-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 700;
-  color: #0f6b33;
-  background: #e9f9ef;
-  border: 1px solid #bde8cc;
-}
-
-.validate-success-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  background: #11a34a;
-  box-shadow: 0 0 0 3px rgba(17, 163, 74, 0.16);
-}
 
 /* ── Excel Preview ── */
 /* No full-bleed — sits inside the panel, scrolls horizontally + vertically */
